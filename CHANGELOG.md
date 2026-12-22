@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.78] - 2026-12-22
+
+### Fixed
+
+- `Engine.logsDecode` now checks which program emitted each report, including nested calls. Pass complete transaction logs to enable filtering. Inputs without invocation markers are still treated as prefiltered.
+
 ## [1.0.77] - 2026-11-16
 
 ### Added

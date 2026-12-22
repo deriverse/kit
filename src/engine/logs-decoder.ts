@@ -1,8 +1,9 @@
 import { Buffer } from 'buffer';
 import { decode } from 'base64-arraybuffer';
+import type { Address } from '@solana/kit';
 
 import { Instrument, LogMessage } from '../types';
-import { dec, lpDec } from '../constants';
+import { dec, lpDec, PROGRAM_ID } from '../constants';
 import { TokenStateModel } from '../structure_models';
 import { tokenDec } from './utils';
 import {
@@ -58,28 +59,48 @@ import {
  * Context needed for decoding transaction logs
  */
 export interface LogsDecoderContext {
+  programId?: Address;
   instruments: Map<number, Instrument>;
   tokens: Map<number, TokenStateModel>;
   uiNumbers: boolean;
 }
 
+const programBoundary = /^Program ([1-9A-HJ-NP-Za-km-z]+) (invoke \[\d+\]|success|failed:.*)$/;
+
 /**
- * Decode transaction logs into structured log messages
+ * Decode transaction logs into structured log messages.
+ * Without runtime invocation markers, callers must supply prefiltered logs.
  * @param data Array of log strings from transaction
- * @param ctx Context containing instruments, tokens, and uiNumbers flag
+ * @param ctx Program, instruments, tokens, and uiNumbers flag
  * @returns Array of decoded log messages
  */
 function decodeTransactionLogs(data: readonly string[], ctx: LogsDecoderContext): LogMessage[] {
-  const { instruments, tokens, uiNumbers } = ctx;
+  const { programId = PROGRAM_ID, instruments, tokens, uiNumbers } = ctx;
+  const scoped = data.some((line) => programBoundary.test(line));
+  const stack: string[] = [];
   let assetTokenDec = 1;
   let crncyTokenDec = 1;
   let logs: LogMessage[] = [];
 
-  for (let log of data) {
+  for (const log of data) {
+    // Different programs can emit the same report tag and length, including during CPI.
+    if (scoped) {
+      const boundary = programBoundary.exec(log);
+      if (boundary) {
+        const [, id, action] = boundary;
+        if (action.startsWith('invoke')) {
+          stack.push(id);
+        } else {
+          const index = stack.lastIndexOf(id);
+          if (index >= 0) stack.length = index;
+        }
+        continue;
+      }
+    }
     if (log.startsWith('Program returned error') || log.startsWith(`Program logged: "Error`)) {
       return [];
     }
-    if (!log.startsWith('Program data: ')) {
+    if (!log.startsWith('Program data: ') || (scoped && stack[stack.length - 1] !== programId)) {
       continue;
     }
     const buffer = Buffer.from(decode(log.substring(14)));

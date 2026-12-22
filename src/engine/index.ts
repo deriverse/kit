@@ -522,6 +522,7 @@ export class Engine {
 
   logsDecode(data: readonly string[]): LogMessage[] {
     return decodeTransactionLogs(data, {
+      programId: this.programId,
       instruments: this.instruments,
       tokens: this.tokens,
       uiNumbers: this.uiNumbers,

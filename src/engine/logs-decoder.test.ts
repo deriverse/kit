@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { encode } from 'base64-arraybuffer';
+import { createSolanaRpc, mainnet } from '@solana/kit';
+import { Engine } from './index';
+import { PROGRAM_ID, ORCA_WHIRLPOOL_PROGRAM_ID, TOKEN_PROGRAM_ID } from '../constants';
 import { decodeTransactionLogs, LogsDecoderContext } from './logs-decoder';
 import { Instrument } from '../types';
 import { TokenStateModel, InstrAccountHeaderModel } from '../structure_models';
@@ -486,6 +489,59 @@ describe('decodeTransactionLogs', () => {
       const logs = ['Program invoke', 'Program returned error: insufficient funds', 'Program data: AQAAAA=='];
       const result = decodeTransactionLogs(logs, ctx);
       expect(result).toEqual([]);
+    });
+  });
+
+  describe('program invocations', () => {
+    function report(seqNo: number | string) {
+      const buffer = createSpotPlaceMassCancelBuffer(100, 0, 1700000000);
+      buffer.writeBigInt64LE(BigInt(seqNo), SpotPlaceMassCancelReportModel.OFFSET_SEQ_NO);
+      return toLogString(buffer);
+    }
+
+    it('ignores matching foreign reports around and inside a Deriverse CPI', () => {
+      const collision = report('2653859494819227000');
+      const logs = [
+        `Program ${ORCA_WHIRLPOOL_PROGRAM_ID} invoke [1]`,
+        collision,
+        `Program ${PROGRAM_ID} invoke [2]`,
+        report(559401512),
+        `Program ${TOKEN_PROGRAM_ID} invoke [3]`,
+        collision,
+        `Program ${TOKEN_PROGRAM_ID} success`,
+        report(559401513),
+        `Program ${PROGRAM_ID} success`,
+        report(559401514),
+        `Program ${ORCA_WHIRLPOOL_PROGRAM_ID} success`,
+      ];
+      expect(decodeTransactionLogs(logs, createTestContext()).map((r) => r.seqNo)).toEqual([559401512, 559401513]);
+    });
+
+    it('uses the configured engine program across top-level instructions', () => {
+      const programId = ORCA_WHIRLPOOL_PROGRAM_ID;
+      const engine = new Engine(createSolanaRpc(mainnet('https://localhost')), { programId });
+      engine.instruments = new Map();
+      engine.tokens = new Map();
+      const logs = [
+        `Program ${PROGRAM_ID} invoke [1]`,
+        report(1),
+        `Program ${PROGRAM_ID} success`,
+        `Program ${programId} invoke [1]`,
+        report(2),
+        `Program ${programId} success`,
+        report(3),
+      ];
+      expect(engine.logsDecode(logs).map((r) => r.seqNo)).toEqual([2]);
+      expect(engine.logsDecode([report(4)]).map((r) => r.seqNo)).toEqual([4]);
+    });
+
+    it('ignores data from a transaction without a Deriverse invocation', () => {
+      const logs = [
+        `Program ${TOKEN_PROGRAM_ID} invoke [1]`,
+        report(1),
+        `Program ${TOKEN_PROGRAM_ID} failed: custom program error: 0x1`,
+      ];
+      expect(decodeTransactionLogs(logs, createTestContext())).toEqual([]);
     });
   });
 

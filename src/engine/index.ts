@@ -561,8 +561,8 @@ export class Engine {
         this.tokens.set(tokenStateModel.id, tokenStateModel);
       });
       const instrAccounts = await findAccountsByTag(ctx, AccountType.INSTR, {
-        offset: 8,
-        length: 16,
+        offset: InstrAccountHeaderModel.OFFSET_INSTR_ID,
+        length: InstrAccountHeaderModel.OFFSET_MASK + 4 - InstrAccountHeaderModel.OFFSET_INSTR_ID,
       });
       instrAccounts.forEach((response) => {
         const buffer = Buffer.from(getBase64Encoder().encode(response.account.data[0]));
@@ -570,7 +570,9 @@ export class Engine {
         instrAccountHeaderModel.instrId = buffer.readUint32LE(0);
         instrAccountHeaderModel.assetTokenId = buffer.readUint32LE(4);
         instrAccountHeaderModel.crncyTokenId = buffer.readUint32LE(8);
-        instrAccountHeaderModel.mask = buffer.readUint32LE(12);
+        instrAccountHeaderModel.mask = buffer.readUint32LE(
+          InstrAccountHeaderModel.OFFSET_MASK - InstrAccountHeaderModel.OFFSET_INSTR_ID,
+        );
         this.instruments.set(instrAccountHeaderModel.instrId, {
           address: response.pubkey,
           header: instrAccountHeaderModel,

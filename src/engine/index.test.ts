@@ -2,7 +2,14 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Address, AccountRole } from '@solana/kit';
 import { Engine } from './index';
 import { PROGRAM_ID, VERSION } from '../constants';
-import { TokenStateModel, InstrAccountHeaderModel, RootStateModel } from '../structure_models';
+import {
+  CommunityAccountHeaderModel,
+  InstrAccountHeaderModel,
+  RootStateModel,
+  TokenStateModel,
+} from '../structure_models';
+import { AccountType, InstrMask } from '../types/enums';
+import { findAccountsByTag } from './account-helpers';
 
 // Mock account-helpers
 vi.mock('./account-helpers', () => ({
@@ -413,6 +420,38 @@ describe('Engine class', () => {
 // ============================================
 // INSTRUCTION METHOD BEHAVIOR TESTS
 // ============================================
+
+describe('Engine.initialize', () => {
+  const encode = (data: Buffer) => [data.toString('base64'), 'base64'] as const;
+
+  it('reads the instrument mask at its own offset, not the asset decimals', async () => {
+    const rootAndCommunity = [Buffer.alloc(RootStateModel.LENGTH), Buffer.alloc(CommunityAccountHeaderModel.LENGTH)];
+    const mockRpc = createMockRpc();
+    mockRpc.getMultipleAccounts.mockReturnValue({
+      send: vi.fn().mockResolvedValue({ value: rootAndCommunity.map((data) => ({ data: encode(data) })) }),
+    });
+
+    const instr = Buffer.alloc(InstrAccountHeaderModel.LENGTH);
+    instr.writeUInt32LE(3, InstrAccountHeaderModel.OFFSET_INSTR_ID);
+    instr.writeUInt32LE(4, InstrAccountHeaderModel.OFFSET_ASSET_TOKEN_ID);
+    instr.writeUInt32LE(5, InstrAccountHeaderModel.OFFSET_CRNCY_TOKEN_ID);
+    instr.writeUInt32LE(9, InstrAccountHeaderModel.OFFSET_ASSET_TOKEN_DECS_COUNT);
+    instr.writeUInt32LE(InstrMask.READY_TO_PERP_UPGRADE, InstrAccountHeaderModel.OFFSET_MASK);
+    vi.mocked(findAccountsByTag).mockImplementation(async (_ctx, tag, slice) => {
+      if (tag !== AccountType.INSTR) return [];
+      const data = slice ? instr.subarray(slice.offset, slice.offset + slice.length) : instr;
+      return [{ pubkey: 'MockInstrAddress111111111111111111111', account: { data: encode(data) } }] as any;
+    });
+
+    const engine = new Engine(mockRpc as any);
+    expect(await engine.initialize()).toBe(true);
+
+    const header = engine.instruments.get(3)!.header;
+    expect(header.assetTokenId).toBe(4);
+    expect(header.crncyTokenId).toBe(5);
+    expect(header.mask).toBe(InstrMask.READY_TO_PERP_UPGRADE);
+  });
+});
 
 describe('Engine instruction methods', () => {
   beforeEach(() => {

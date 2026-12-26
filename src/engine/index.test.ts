@@ -1,8 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Address, AccountRole } from '@solana/kit';
+import { Address, AccountRole, getAddressDecoder, getAddressEncoder } from '@solana/kit';
 import { Engine } from './index';
 import { PROGRAM_ID, VERSION } from '../constants';
-import { TokenStateModel, InstrAccountHeaderModel, RootStateModel } from '../structure_models';
+import {
+  CommunityAccountHeaderModel,
+  InstrAccountHeaderModel,
+  RootStateModel,
+  TokenStateModel,
+} from '../structure_models';
+import { AccountType, InstrMask } from '../types/enums';
+import { findAccountsByTag, getAccountByTag, getTokenAccount } from './account-helpers';
 
 // Mock account-helpers
 vi.mock('./account-helpers', () => ({
@@ -413,6 +420,163 @@ describe('Engine class', () => {
 // ============================================
 // INSTRUCTION METHOD BEHAVIOR TESTS
 // ============================================
+
+describe('Engine.initialize', () => {
+  const DRVS_MINT = key(1);
+  const ASSET_MINT = key(2);
+  const CRNCY_MINT = key(3);
+  const NO_INSTR_MINT = key(4);
+
+  function key(byte: number): Address {
+    return getAddressDecoder().decode(new Uint8Array(32).fill(byte));
+  }
+
+  const encode = (data: Buffer) => [data.toString('base64'), 'base64'] as const;
+
+  function tokenAccount(id: number, mint: Address): Buffer {
+    const data = Buffer.alloc(TokenStateModel.LENGTH);
+    data.set(getAddressEncoder().encode(mint), TokenStateModel.OFFSET_ADDRESS);
+    data.writeUInt32LE(id, TokenStateModel.OFFSET_ID);
+    return data;
+  }
+
+  // Token accounts live at `token:<mint>`; `tokens` are the ones the venue has registered.
+  function setup(tokens: Map<Address, Buffer>, tokensCount = tokens.size) {
+    const root = Buffer.alloc(RootStateModel.LENGTH);
+    root.set(getAddressEncoder().encode(DRVS_MINT), RootStateModel.OFFSET_DRVS_MINT_ADDRESS);
+    root.writeUInt32LE(tokensCount, RootStateModel.OFFSET_TOKENS_COUNT);
+
+    const instr = Buffer.alloc(InstrAccountHeaderModel.LENGTH);
+    instr.writeUInt32LE(3, InstrAccountHeaderModel.OFFSET_INSTR_ID);
+    instr.writeUInt32LE(1, InstrAccountHeaderModel.OFFSET_ASSET_TOKEN_ID);
+    instr.writeUInt32LE(2, InstrAccountHeaderModel.OFFSET_CRNCY_TOKEN_ID);
+    instr.writeUInt32LE(9, InstrAccountHeaderModel.OFFSET_ASSET_TOKEN_DECS_COUNT);
+    instr.writeUInt32LE(InstrMask.READY_TO_PERP_UPGRADE, InstrAccountHeaderModel.OFFSET_MASK);
+    instr.set(getAddressEncoder().encode(ASSET_MINT), InstrAccountHeaderModel.OFFSET_ASSET_MINT);
+    instr.set(getAddressEncoder().encode(CRNCY_MINT), InstrAccountHeaderModel.OFFSET_CRNCY_MINT);
+
+    const accounts = new Map<string, Buffer>([
+      ['root', root],
+      ['community', Buffer.alloc(CommunityAccountHeaderModel.LENGTH)],
+    ]);
+    tokens.forEach((data, mint) => accounts.set(`token:${mint}`, data));
+    vi.mocked(getAccountByTag).mockImplementation(
+      async (_ctx, tag) => (tag === AccountType.ROOT ? 'root' : 'community') as Address,
+    );
+    vi.mocked(getTokenAccount).mockImplementation(async (_ctx, mint) => `token:${mint}` as Address);
+    vi.mocked(findAccountsByTag).mockReset();
+    vi.mocked(findAccountsByTag).mockImplementation(async (_ctx, tag, slice) => {
+      const found = tag === AccountType.INSTR ? [instr] : [...tokens.values()];
+      return found.map((account) => {
+        const data = slice ? account.subarray(slice.offset, slice.offset + slice.length) : account;
+        return { pubkey: 'MockInstrAddress111111111111111111111', account: { data: encode(data) } };
+      }) as any;
+    });
+    const mockRpc = createMockRpc();
+    mockRpc.getMultipleAccounts.mockImplementation((addresses: string[]) => ({
+      send: async () => ({
+        value: addresses.map((address) => {
+          const data = accounts.get(address);
+          return data ? { data: encode(data) } : null;
+        }),
+      }),
+    }));
+
+    return { engine: new Engine(mockRpc as any), mockRpc };
+  }
+
+  const scans = () => vi.mocked(findAccountsByTag).mock.calls.map(([, tag]) => tag);
+
+  it('reads the instrument mask at its own offset, not the asset decimals', async () => {
+    const { engine } = setup(new Map());
+    expect(await engine.initialize()).toBe(true);
+
+    const header = engine.instruments.get(3)!.header;
+    expect(header.assetTokenId).toBe(1);
+    expect(header.crncyTokenId).toBe(2);
+    expect(header.mask).toBe(InstrMask.READY_TO_PERP_UPGRADE);
+  });
+
+  it('loads DRVS and the tokens of the instruments with one program scan', async () => {
+    const { engine } = setup(
+      new Map([
+        [DRVS_MINT, tokenAccount(0, DRVS_MINT)],
+        [ASSET_MINT, tokenAccount(1, ASSET_MINT)],
+        [CRNCY_MINT, tokenAccount(2, CRNCY_MINT)],
+      ]),
+    );
+    expect(await engine.initialize()).toBe(true);
+
+    expect(scans()).toEqual([AccountType.INSTR]);
+    expect([...engine.tokens].map(([id, token]) => [id, token.address])).toEqual([
+      [0, DRVS_MINT],
+      [1, ASSET_MINT],
+      [2, CRNCY_MINT],
+    ]);
+  });
+
+  it('scans the tokens when one of the root account is named by no instrument', async () => {
+    // The root account was read before the token of id 3 was registered: it counts three, and three are found by mint.
+    const { engine } = setup(
+      new Map([
+        [DRVS_MINT, tokenAccount(0, DRVS_MINT)],
+        [NO_INSTR_MINT, tokenAccount(1, NO_INSTR_MINT)],
+        [CRNCY_MINT, tokenAccount(2, CRNCY_MINT)],
+        [ASSET_MINT, tokenAccount(3, ASSET_MINT)],
+      ]),
+      3,
+    );
+    expect(await engine.initialize()).toBe(true);
+
+    expect(scans()).toEqual([AccountType.INSTR, AccountType.TOKEN]);
+    expect(engine.tokens.get(1)!.address).toBe(NO_INSTR_MINT);
+    expect(engine.tokens.size).toBe(4);
+  });
+
+  // Run `during` when the token accounts are asked for.
+  function onTokenRead(mockRpc: ReturnType<typeof createMockRpc>, during: () => void) {
+    const read = mockRpc.getMultipleAccounts.getMockImplementation()!;
+    mockRpc.getMultipleAccounts.mockImplementation((addresses: string[]) => ({
+      send: async () => {
+        if (addresses[0] !== 'root') during();
+        return read(addresses).send();
+      },
+    }));
+  }
+
+  it('shows no instrument until its tokens are loaded', async () => {
+    const { engine, mockRpc } = setup(new Map());
+    onTokenRead(mockRpc, () => {
+      expect(engine.instruments.size).toBe(0);
+      throw new Error('HTTP 429');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    expect(await engine.initialize()).toBe(false);
+    expect(logged).toHaveBeenCalledWith('Initialization failed:', new Error('HTTP 429'));
+    logged.mockRestore();
+
+    expect(engine.instruments.size).toBe(0);
+  });
+
+  it('keeps an instrument added while it runs', async () => {
+    const { engine, mockRpc } = setup(new Map());
+    onTokenRead(mockRpc, () => engine.instruments.set(7, createMockInstrumentsMap().get(1)));
+
+    expect(await engine.initialize()).toBe(true);
+    expect([...engine.instruments.keys()].sort()).toEqual([3, 7]);
+  });
+
+  it('keeps the known tokens while it runs again', async () => {
+    const { engine, mockRpc } = setup(new Map([[DRVS_MINT, tokenAccount(0, DRVS_MINT)]]));
+    expect(await engine.initialize()).toBe(true);
+    let known: number[] = [];
+    onTokenRead(mockRpc, () => (known = [...engine.tokens.keys()]));
+
+    expect(await engine.initialize()).toBe(true);
+    expect(known).toEqual([0]);
+  });
+});
 
 describe('Engine instruction methods', () => {
   beforeEach(() => {

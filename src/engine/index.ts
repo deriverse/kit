@@ -4,6 +4,7 @@ import {
   SolanaRpcApiMainnet,
   Base64EncodedDataResponse,
   Rpc,
+  getAddressDecoder,
   getBase64Encoder,
   getProgramDerivedAddress,
   Commitment,
@@ -552,27 +553,37 @@ export class Engine {
         throw new Error('Initialization failed: getMultipleAccountsInfo');
       }
       this.rootStateModel = RootStateModel.fromBuffer(infos.value[0].data);
-      this.tokens = new Map();
+      // Kept from an earlier call: a new token takes the next id, so the known ones stay valid.
+      this.tokens ??= new Map();
       this.instruments = new Map();
       this.privateMode = (this.rootStateModel.mask & 1) != 0;
-      const tokenAccounts = await findAccountsByTag(ctx, AccountType.TOKEN);
-      tokenAccounts.forEach((t) => {
-        let tokenStateModel = TokenStateModel.fromBuffer(t.account.data);
-        this.tokens.set(tokenStateModel.id, tokenStateModel);
-      });
+      // One program scan: RPC providers limit getProgramAccounts far below other calls. The instruments name the mint of
+      // every token but DRVS, which has no instrument of its own.
+      const sliceOffset = InstrAccountHeaderModel.OFFSET_INSTR_ID;
       const instrAccounts = await findAccountsByTag(ctx, AccountType.INSTR, {
-        offset: 8,
-        length: 16,
+        offset: sliceOffset,
+        length: InstrAccountHeaderModel.OFFSET_CRNCY_MINT + 32 - sliceOffset,
       });
-      instrAccounts.forEach((response) => {
-        const buffer = Buffer.from(getBase64Encoder().encode(response.account.data[0]));
+      const instrSlices = instrAccounts.map((response) => ({
+        address: response.pubkey,
+        buffer: Buffer.from(getBase64Encoder().encode(response.account.data[0])),
+      }));
+      const mints = new Set<Address>([this.rootStateModel.drvsMintAddress]);
+      instrSlices.forEach(({ buffer }) => {
+        for (const offset of [InstrAccountHeaderModel.OFFSET_ASSET_MINT, InstrAccountHeaderModel.OFFSET_CRNCY_MINT]) {
+          mints.add(getAddressDecoder().decode(buffer.subarray(offset - sliceOffset, offset - sliceOffset + 32)));
+        }
+      });
+      // Before the instruments: one whose tokens are not loaded would give unscaled quantities.
+      await this.loadTokens(ctx, [...mints]);
+      instrSlices.forEach(({ address, buffer }) => {
         let instrAccountHeaderModel = new InstrAccountHeaderModel();
         instrAccountHeaderModel.instrId = buffer.readUint32LE(0);
         instrAccountHeaderModel.assetTokenId = buffer.readUint32LE(4);
         instrAccountHeaderModel.crncyTokenId = buffer.readUint32LE(8);
-        instrAccountHeaderModel.mask = buffer.readUint32LE(12);
+        instrAccountHeaderModel.mask = buffer.readUint32LE(InstrAccountHeaderModel.OFFSET_MASK - sliceOffset);
         this.instruments.set(instrAccountHeaderModel.instrId, {
-          address: response.pubkey,
+          address,
           header: instrAccountHeaderModel,
           spotBids: [],
           spotAsks: [],
@@ -585,6 +596,33 @@ export class Engine {
     } catch (err) {
       console.error('Initialization failed:', err);
       return false;
+    }
+  }
+
+  /**
+   * Load the token accounts of `mints`, and scan for the rest when one of the root account's tokens is not among them.
+   */
+  private async loadTokens(ctx: AccountHelperContext, mints: Address[]) {
+    const addresses = await Promise.all(mints.map((mint) => getTokenAccountFn(ctx, mint)));
+    // getMultipleAccounts takes at most 100 addresses
+    for (let i = 0; i < addresses.length; i += 100) {
+      const infos = await this.rpc
+        .getMultipleAccounts(addresses.slice(i, i + 100), { commitment: this.commitment, encoding: 'base64' })
+        .send();
+      infos.value.forEach((info) => {
+        if (info != null) {
+          const tokenStateModel = TokenStateModel.fromBuffer(info.data);
+          this.tokens.set(tokenStateModel.id, tokenStateModel);
+        }
+      });
+    }
+    const ids = Array.from({ length: this.rootStateModel.tokensCount }, (_, id) => id);
+    if (ids.some((id) => !this.tokens.has(id))) {
+      const tokenAccounts = await findAccountsByTag(ctx, AccountType.TOKEN);
+      tokenAccounts.forEach((t) => {
+        const tokenStateModel = TokenStateModel.fromBuffer(t.account.data);
+        this.tokens.set(tokenStateModel.id, tokenStateModel);
+      });
     }
   }
 
